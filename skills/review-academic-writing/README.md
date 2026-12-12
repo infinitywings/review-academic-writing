@@ -13,11 +13,11 @@ This folder is both a Claude Code skill and the plugin content that the manifest
 In a session, register the marketplace (named `infinitywings`) and install the plugin:
 
 ```
-/plugin marketplace add infinitywings/review-academic-writing
+/plugin marketplace add rka-project/review-academic-writing
 /plugin install review-academic-writing@infinitywings
 ```
 
-Claude Code 2.1.275 and later can do this in one step: `/plugin install review-academic-writing --marketplace infinitywings/review-academic-writing`. The command-line equivalent is `claude plugin marketplace add infinitywings/review-academic-writing` followed by `claude plugin install review-academic-writing@infinitywings`. Once installed, the skill is named `review-academic-writing:review-academic-writing`; Claude Code replaces `${CLAUDE_SKILL_DIR}` in SKILL.md with the actual path of this folder.
+Claude Code 2.1.275 and later can do this in one step: `/plugin install review-academic-writing --marketplace rka-project/review-academic-writing`. The command-line equivalent is `claude plugin marketplace add rka-project/review-academic-writing` followed by `claude plugin install review-academic-writing@infinitywings`. Once installed, the skill is named `review-academic-writing:review-academic-writing`; Claude Code replaces `${CLAUDE_SKILL_DIR}` in SKILL.md with the actual path of this folder.
 
 To try local changes without the marketplace, run `claude --plugin-dir .` from the repository root to start a session; `claude plugin validate .` checks both manifests, and `claude --plugin-dir . plugin details review-academic-writing` should list one skill.
 
