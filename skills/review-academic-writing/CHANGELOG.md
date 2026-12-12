@@ -2,6 +2,16 @@
 
 ## 未发布
 
+- **读者派发脚本可以发送图片，新增 `visual` 子命令。** 之后要做的版面检查需要让模型看稿件渲染出来的页面。以前 `dispatch_reader.py` 在三种运行方式下都只发文字。这次只加发图的能力和一个通用子命令，版面检查本身不在这次改动里。
+  - **三种运行方式的 `call` 多了一个可选参数 `images`（图片路径列表）。** 不带图片时，三种运行方式的行为和以前一样：命令行、请求体、写出的文件都不变，只有来源记录多了一个空的 `images` 列表。原有测试一条没改，全部通过。
+  - **`claude`：** 带图片时，命令行用 `--input-format stream-json --output-format stream-json --verbose` 代替 `--output-format json`，标准输入是一行 JSON：一条用户消息，内容先是文字块，再按顺序每张图片一个 base64 图片块。输出按行解析，取 `type` 为 `result` 的事件当作信封（按类型找，不按位置）。`<label>.cli.json` 是这个事件，另加 `stream_events`，只记其余事件的 `type` 和 `subtype`，不记正文。没有 result 事件、`is_error` 为真、`subtype` 不是 `success`、或结果文字里有 `Image could not be processed`（命令行以此表示模型没看到图片），都算调用失败，和退出码非零一样进入纠错。
+  - **`codex`：** 每张图片加一个 `-i FILE`，放在固定参数之后、其他选项之前；命令行结尾由 `-` 改成 `-- -`。`codex exec` 的 `--image` 可以接任意多个文件，不加 `--` 的话，表示“从标准输入读提示”的 `-` 会被当成又一张图片。
+  - **`http`：** 用户消息的 `content` 变成列表：一个 `text` 部分，再每张图片一个 `image_url` 部分，地址是 `data:<媒体类型>;base64,<数据>`。控制标记的替换只作用于文字部分。`server/llm.py` 的编辑运行时覆盖了三个参数的 `request_body`，所以第四个参数只在有图片时才传，服务器那条线不受影响。
+  - **图片的检查：** 媒体类型看文件开头的字节，不看文件名，只收 PNG、JPEG、GIF、WebP。一次调用最多 20 张，每张最大 10 MB。类型不对、超过大小、读不了、超过张数，都在调用之前拒绝，报错里写明限制。
+  - **来源记录：** 每次调用的 `<label>.provenance.json` 多一个 `images` 列表，每张图片记 `path`、`sha256`、`bytes`、`media_type`；没有图片时是空列表。图片不复制到事件目录。`<label>.prompt.txt` 和 `prompt_sha256` 仍然只是文字提示。纠错时重发同样的图片。
+  - **新增 `dispatch_reader.py visual --events DIR --prompt-file PROMPT.txt --packet PACKET.json --image FILE [FILE ...] --out ANSWER.json [--label L] [--require KEY ...] [--schema SCHEMA.json]`：** 发送提示文件、空行、读者包，再加图片。回答必须是一个 JSON 对象，并且含有 `--require` 列出的每个键；缺键、不是 JSON、或输入只有拉丁字母文字而回答用了别的语言，都按其他子命令的办法纠错，最多两次。通过后写入 `--out`，文件已存在时在调用之前拒绝。`--schema` 的传法和 `challenge` 一样，只有配置了 `json_schema` 的 http 运行方式会发出去。默认标签 `V01`。系统提示新增 `visual` 角色：仔细看图，只根据图片和读者包里看得到的内容回答。
+  - **测试：** 包内 416 个（原 397 个，新增 19 个；没有 spaCy 时 `OK (skipped=1)`），在 Python 3.15 和 `/usr/bin/python3`（3.9.6）上都通过；`evals/tests` 16 个在 3.15 上通过。测试用的 PNG 在测试里用 `zlib` 和 `struct` 生成，仓库里没有加二进制文件。三个读者脚本单独复制出去后 `visual` 也能跑，有一条测试覆盖。
+  - **哪些对着真实服务验证过，哪些没有：** `claude` 的发图形式在 2026-12-12 用一次真实调用核对过（模型看到了图片，输出流里有上面说的 result 事件），代码按那次观察到的格式写。合入的代码本身没有再对真实的 `claude` 跑过。`codex` 的 `-i` 和 `-- -` 只依据 `codex exec --help` 的说明，`http` 的 `image_url` 形式只依据通用的接口约定；两者都只对着测试替身跑过，没有对真实的 `codex` 命令或真实端点验证。
 - **仓库迁到 `rka-project` 组织。** 2026-12-12 起仓库地址是 `https://github.com/rka-project/review-academic-writing`，旧地址自动跳转。安装说明和 `plugin.json` 里的地址已改。市场名仍是 `infinitywings`，所以已安装的插件标识 `review-academic-writing@infinitywings` 不变。
 - **三档深度：快速、标准、深入，默认快速（改造计划 R5）。** 以前每次评审都做全套：每条保留的问题都写改稿并做保真审计，再加一轮遮罩阅读。现在分三档，由使用者在开始前选定，报告里写明用的是哪一档、没做什么。日志 schema 仍是 7，0.21.0 写出的日志和评审照旧通过。
   - **三档各做什么。** 快速（`quick`，默认）：阅读笔记和编辑检查；每节末尾一个前缀读者；独立质疑；决定；修改只记做法，不写改稿，不做保真审计；不做遮罩阅读。标准（`standard`）：在快速的基础上，为每条接受的问题写改稿，并逐条做保真审计。深入（`deep`）：在标准的基础上加一轮带回忆题的遮罩阅读，读者意见不一致的地方加分支提问。
