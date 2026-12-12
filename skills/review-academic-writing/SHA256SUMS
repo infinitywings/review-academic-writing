@@ -1,6 +1,6 @@
 0.8 is preserved as ../../file.tar (a plain-text concatenation of the 0.8 files in path order); 0.21.0 is the previous entry in CHANGELOG.md.
-e6085675d39f36f2fef5cb29d8be8bbb629fc70073393b98f85e62f0e4ec07ee  CHANGELOG.md
-cea837eb0ee720b021ac5a06ceb295b1c355610b68974a26c07f8d84ed5a3907  README.md
+961864978f86dbcf6be3aaa3033f9364e90c1af8d3dd2f57bfb16d94b6b4e407  CHANGELOG.md
+4a87a3f35fd46c502b8350d5f0400a2cba4115ac29f6eb6df5c1cfd700065771  README.md
 aae5d9a46f4ffa7db374fe0292cca6372a081bb33cf4868f89062236237ddbe1  SKILL.md
 363c6aacbb689a2ef691b69674629f647f1afafebc9dc353a86e6b09300b24f6  VERSION
 190de4fdc3df9ebb22ab8ee00791b2eecaa6dc621b129b6052a95973948b38b4  agents/openai.yaml

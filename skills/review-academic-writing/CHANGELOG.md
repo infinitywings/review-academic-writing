@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- **仓库迁到 `rka-project` 组织。** 2026-12-12 起仓库地址是 `https://github.com/rka-project/review-academic-writing`，旧地址自动跳转。安装说明和 `plugin.json` 里的地址已改。市场名仍是 `infinitywings`，所以已安装的插件标识 `review-academic-writing@infinitywings` 不变。
 - **三档深度：快速、标准、深入，默认快速（改造计划 R5）。** 以前每次评审都做全套：每条保留的问题都写改稿并做保真审计，再加一轮遮罩阅读。现在分三档，由使用者在开始前选定，报告里写明用的是哪一档、没做什么。日志 schema 仍是 7，0.21.0 写出的日志和评审照旧通过。
   - **三档各做什么。** 快速（`quick`，默认）：阅读笔记和编辑检查；每节末尾一个前缀读者；独立质疑；决定；修改只记做法，不写改稿，不做保真审计；不做遮罩阅读。标准（`standard`）：在快速的基础上，为每条接受的问题写改稿，并逐条做保真审计。深入（`deep`）：在标准的基础上加一轮带回忆题的遮罩阅读，读者意见不一致的地方加分支提问。
   - **深度记在最终评审里，不记在范围记录里。** `corrected-run` 逐字节复制开始回执，深度写在那里的话以后就升不了档。要把做完的评审升档，开一个更正运行：升到标准用 `review_steps.py corrected-run --restart-at repairs`，升到深入用 `--restart-at reconcile`（要补回忆题时用 `--restart-at checks`）。

@@ -45,12 +45,12 @@ You need Claude Code (or Claude Desktop's Code tab) or OpenAI Codex, signed in t
 
 **Easiest: ask Claude Code to do it.** Paste this into a Claude Code session:
 
-> Install the plugin at https://github.com/infinitywings/review-academic-writing (`claude plugin install review-academic-writing --marketplace https://github.com/infinitywings/review-academic-writing`). Then run its `scripts/setup_mineru.sh`, found under `~/.claude/plugins/cache/infinitywings/review-academic-writing/<version>/skills/review-academic-writing/scripts/`, to install the local MinerU PDF parser and wait until its parse server is ready. Do not use MinerU's `--remote` option. Remind me to restart when you are done.
+> Install the plugin at https://github.com/rka-project/review-academic-writing (`claude plugin install review-academic-writing --marketplace https://github.com/rka-project/review-academic-writing`). Then run its `scripts/setup_mineru.sh`, found under `~/.claude/plugins/cache/infinitywings/review-academic-writing/<version>/skills/review-academic-writing/scripts/`, to install the local MinerU PDF parser and wait until its parse server is ready. Do not use MinerU's `--remote` option. Remind me to restart when you are done.
 
 **Claude Code, by hand.** Inside a session:
 
 ```
-/plugin marketplace add infinitywings/review-academic-writing
+/plugin marketplace add rka-project/review-academic-writing
 /plugin install review-academic-writing@infinitywings
 ```
 
