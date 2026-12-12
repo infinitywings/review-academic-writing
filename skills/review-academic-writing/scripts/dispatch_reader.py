@@ -13,10 +13,11 @@ Subcommands:
 
   prefix   build or take a prefix packet, dispatch it, run review_packets check-observation.
   prefix-batch
-           dispatch every prefix entry of a journal's recorded checkpoint plan, several at a
-           time (--jobs). Each packet ends right after its plan entry's anchor quote. The
-           results are indexed in <events>/prefix-batch.json; a rerun keeps the readers that
-           passed and calls only the others.
+           dispatch every prefix entry of a checkpoint plan, several at a time (--jobs). The
+           plan is the one a journal records (--journal) or, without a journal, a file
+           (--plan, with the reader profile as --profile). Each packet ends right after its
+           plan entry's anchor quote. The results are indexed in <events>/prefix-batch.json;
+           a rerun keeps the readers that passed and calls only the others.
   masked   drive a masked_reader run to completion: packet, dispatch, record, repeat. With
            --recall-every N and --recall-questions, every N windows the reader also answers
            closed questions from its notes alone (a recall event; wrong and "I don't know"
@@ -63,16 +64,16 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Union
 import urllib.error
 import urllib.parse
 import urllib.request
 import unicodedata
+import warnings
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import masked_reader as mr  # noqa: E402
 import review_packets as rp  # noqa: E402
-import review_steps as rs  # noqa: E402
 
 
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "assets" / "prompts"
@@ -106,6 +107,8 @@ BUDGET_TARGET_FRACTION = 0.85
 MAX_CORRECTIONS = 2
 ATTEMPT_SUFFIXES = rp.ATTEMPT_SUFFIXES
 BATCH_DEFAULT_JOBS = 4
+BATCH_FORMS = ("prefix-batch takes its plan from a journal or from files. Give exactly one of the two forms: "
+               "--journal J --index I, or --plan PLAN.json --profile PROFILE.json --index I.")
 # A plan id becomes the label of its call files, so it must be a plain file-name stem.
 FILE_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 LOOKUP_STALL_LIMIT = 3
@@ -681,7 +684,8 @@ class HttpRuntime:
         }
         return {"started_at": started_at, "seconds": seconds, "record": result["record"], "raw": result["raw"], "error": error, "provenance": provenance}
 
-Runtime = ClaudeRuntime | CodexRuntime | HttpRuntime
+
+Runtime = Union[ClaudeRuntime, CodexRuntime, HttpRuntime]
 
 
 def recorded_format(response_format: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -1058,34 +1062,85 @@ def dispatch_prefix(events: Events, runtime: Runtime, label: str, packet: dict[s
     return attempt_chain(events, runtime, "reader", label, events.generic_prompt("prefix"), packet_file.read_bytes(), packet_file, accept)
 
 
-def prefix_plan(journal: Path, index: Any, only: str | None) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    """The start receipt, every prefix entry of the recorded checkpoint plan, and the entries this run dispatches.
+def journal_plan(journal: Path, index: Any) -> tuple[Any, list[dict[str, Any]]]:
+    """The reader profile and the checkpoint plan that a journal records.
 
     Readers are dispatched after the checks stage is recorded, so that the editor's own
     review cannot be written with their answers in view, and before reconcile closes the
     reader evidence.
     """
+    try:
+        # Imported here and not at the top: every other command, and the --plan form of this one, runs where review_steps.py is absent.
+        import review_steps as rs
+    except ImportError as exc:
+        raise DispatchError(f"--journal needs review_steps.py beside this script ({exc}). Without a journal, give the plan as files: --plan PLAN.json --profile PROFILE.json.") from exc
     start, notes, _ = rs.load_run(journal, index)
     if "checks" not in notes:
         raise DispatchError("This journal has no recorded checks stage. Record it first (review_steps.py record --stage checks); prefix-batch dispatches the prefix entries of its checkpoint_plan.")
     if "reconcile" in notes:
         raise DispatchError("This journal already records the reconcile stage, so its reader evidence is closed. To dispatch readers again, start a corrected run (review_steps.py corrected-run --restart-at reconcile).")
-    planned = [row for row in notes["checks"]["checkpoint_plan"] if row["mode"] in rs.PREFIX_MODES]
+    return start["profile"], notes["checks"]["checkpoint_plan"]
+
+
+def file_plan(plan_file: Path, profile_file: Path, index: Any) -> tuple[Any, list[dict[str, Any]]]:
+    """The reader profile and the plan read from two files, for use without a journal.
+
+    The plan is a JSON array of entries, or an object whose checkpoint_plan is one, so a checks
+    notes file works as it is. An entry needs a string id that no other entry has and an
+    anchor {block_id, quote} in a block of the index; a journal's plan passed the same checks
+    when its checks stage was recorded.
+    """
+    blocks = {block["block_id"] for block in rp.validate_index(index)["blocks"]}
+    try:
+        profile = rp._profile(rp.load_json(profile_file))
+    except rp.ReviewDataError as exc:
+        raise DispatchError(f"--profile {profile_file}: {exc}") from exc
+    value = rp.load_json(plan_file)
+    entries = value.get("checkpoint_plan") if isinstance(value, dict) else value
+    if not isinstance(entries, list):
+        raise DispatchError(f"--plan {plan_file} must hold a JSON array of plan entries, or an object whose checkpoint_plan is that array (a checks notes file works as it is).")
+    seen: set[str] = set()
+    for number, entry in enumerate(entries, 1):
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"]:
+            raise DispatchError(f"--plan {plan_file}: entry {number} must be an object with a string id and an anchor {{block_id, quote}}. No reader was called.")
+        plan_id, anchor = entry["id"], entry.get("anchor")
+        if plan_id in seen:
+            raise DispatchError(f"--plan {plan_file}: the id {plan_id!r} names more than one entry (entry {number} repeats it); each id labels one reader's files. No reader was called.")
+        seen.add(plan_id)
+        if not isinstance(anchor, dict) or not isinstance(anchor.get("block_id"), str) or not isinstance(anchor.get("quote"), str):
+            raise DispatchError(f"Plan entry {plan_id}: it needs an anchor {{block_id, quote}} of two strings. No reader was called.")
+        if anchor["block_id"] not in blocks:
+            raise DispatchError(f"Plan entry {plan_id}: anchor.block_id {anchor['block_id']!r} is not a block of the index. No reader was called.")
+    return profile, entries
+
+
+def prefix_plan(args: argparse.Namespace, index: Any) -> tuple[Any, list[dict[str, Any]], list[dict[str, Any]]]:
+    """The reader profile, every prefix entry of the plan, and the entries this run dispatches."""
+    if (args.journal is None) == (args.plan is None) or (args.plan is None) != (args.profile is None):
+        raise DispatchError(BATCH_FORMS)
+    if args.journal is not None:
+        profile, plan = journal_plan(Path(args.journal), index)
+        named = "recorded checkpoint_plan"
+    else:
+        profile, plan = file_plan(Path(args.plan), Path(args.profile), index)
+        named = f"plan in {args.plan}"
+    # An entry without a mode is a prefix entry: a plan written for this command alone need not name one.
+    planned = [row for row in plan if "mode" not in row or (isinstance(row["mode"], str) and row["mode"] in rp.PREFIX_MODES)]
     if not planned:
-        raise DispatchError("The recorded checkpoint_plan has no fresh-prefix or bounded-request entry to dispatch.")
+        raise DispatchError(f"The {named} has no fresh-prefix or bounded-request entry to dispatch.")
     ids = [row["id"] for row in planned]
     selected = planned
-    if only is not None:
-        wanted = [name.strip() for name in only.split(",") if name.strip()]
+    if args.only is not None:
+        wanted = [name.strip() for name in args.only.split(",") if name.strip()]
         unknown = [name for name in wanted if name not in ids]
         if unknown or not wanted:
-            raise DispatchError(f"--only names {', '.join(unknown) or 'no id'}; the prefix entries of the recorded checkpoint_plan are: {', '.join(ids)}.")
+            raise DispatchError(f"--only names {', '.join(unknown) or 'no id'}; the prefix entries of the {named} are: {', '.join(ids)}.")
         selected = [row for row in planned if row["id"] in wanted]
     for row in selected:
         if FILE_LABEL.fullmatch(row["id"]) is None:
             raise DispatchError(f"Plan entry {row['id']!r}: the id labels the call files, so it must be letters, digits, '_' or '-' only. "
                                 "Leave it out with --only and dispatch it with the prefix command under a --label of your choice.")
-    return start, planned, selected
+    return profile, planned, selected
 
 
 def accepted_prefix(events: Events, base: str, packet: dict[str, Any]) -> dict[str, Any] | None:
@@ -1132,15 +1187,15 @@ def replace_json(path: Path, value: Any) -> None:
 def run_prefix_batch(args: argparse.Namespace, events: Events, runtime: Runtime) -> dict[str, Any]:
     if args.jobs < 1:
         raise DispatchError("--jobs must be at least 1.")
-    journal = Path(args.journal)
     index = rp.load_json(args.index)
-    start, planned, selected = prefix_plan(journal, index, args.only)
+    profile, planned, selected = prefix_plan(args, index)
+    source = {"journal": None if args.journal is None else str(Path(args.journal)), "plan": None if args.plan is None else str(Path(args.plan))}
     blocks = {block["block_id"]: block for block in index["blocks"]}
     packets: dict[str, dict[str, Any]] = {}
     for entry in selected:
         try:
             stop = rp.anchor_stop_offset(blocks[entry["anchor"]["block_id"]], entry["anchor"]["quote"])
-            packets[entry["id"]] = rp.build_packet(index, start["profile"], stop_offset=stop)
+            packets[entry["id"]] = rp.build_packet(index, profile, stop_offset=stop)
         except rp.ReviewDataError as exc:
             raise DispatchError(f"Plan entry {entry['id']}: {exc} No reader was called.") from exc
 
@@ -1183,14 +1238,14 @@ def run_prefix_batch(args: argparse.Namespace, events: Events, runtime: Runtime)
             rows[row["plan_id"]] = row
 
     batch_file = events.dir / rp.PREFIX_BATCH_FILE
-    earlier = earlier_batch_rows(batch_file, start["snapshot_id"])
+    earlier = earlier_batch_rows(batch_file, index["snapshot_id"])
 
     def carried(entry: dict[str, Any]) -> dict[str, Any]:
         """The earlier row of an entry --only left out, kept only while its packet is still the one this plan entry gives."""
         row = earlier.get(entry["id"])
         try:
             stop = rp.anchor_stop_offset(blocks[entry["anchor"]["block_id"]], entry["anchor"]["quote"])
-            current = rp.build_packet(index, start["profile"], stop_offset=stop)["checkpoint_id"]
+            current = rp.build_packet(index, profile, stop_offset=stop)["checkpoint_id"]
         except rp.ReviewDataError:
             current = None
         if row is not None and current is not None and row.get("checkpoint_id") == current:
@@ -1198,14 +1253,14 @@ def run_prefix_batch(args: argparse.Namespace, events: Events, runtime: Runtime)
         return batch_row(entry["id"], "not_run", None, "not selected by --only")
 
     entries = [rows.get(entry["id"]) or carried(entry) for entry in planned]
-    replace_json(batch_file, {"journal": str(journal), "snapshot_id": start["snapshot_id"], "entries": entries})
+    replace_json(batch_file, {**source, "snapshot_id": index["snapshot_id"], "entries": entries})
 
     failed = [plan_id for plan_id, row in rows.items() if row["status"] == "failed"]
     kept = sum(1 for row in rows.values() if row["status"] == "kept")
     outcome = (f"{len(rows) - len(failed)} of {len(rows)} prefix readers passed check-observation"
                + (f" ({kept} kept from an earlier run, no new call)" if kept else "") + (f"; failed: {', '.join(failed)}" if failed else "") + ".")
     events.calls.sort(key=lambda call: call["label"])
-    return events.finish("prefix-batch", outcome, not failed, {"journal": str(journal), "batch": str(batch_file), "entries": entries})
+    return events.finish("prefix-batch", outcome, not failed, {**source, "batch": str(batch_file), "entries": entries})
 
 
 def load_recall_questions(path: str | None, plan_id: str | None, block_ids: set[str]) -> list[dict[str, Any]]:
@@ -1508,8 +1563,11 @@ def load_hedge_list(path: str | None) -> list[str]:
         if compiled.match("") is not None:
             raise DispatchError(f"--hedge-list pattern {pattern!r} matches the empty string; every pattern must require at least one character.")
     try:
-        re.compile("|".join((*rp.HEDGE_PATTERNS, *patterns)), re.IGNORECASE)
-    except re.error as exc:
+        with warnings.catch_warnings():
+            # Before Python 3.11 an inline flag after the start of the expression only warns, and then applies to the built-in patterns too.
+            warnings.simplefilter("error", DeprecationWarning)
+            re.compile("|".join((*rp.HEDGE_PATTERNS, *patterns)), re.IGNORECASE)
+    except (re.error, DeprecationWarning) as exc:
         raise DispatchError(f"--hedge-list patterns do not combine with the built-in list (no inline flags such as (?i) are allowed): {exc}") from exc
     return patterns
 
@@ -1629,10 +1687,12 @@ def _parser() -> argparse.ArgumentParser:
         if label:
             command.add_argument("--label", help="Label for this call (default: next free P01/BR01, or the candidate id).")
 
-    batch = commands.add_parser("prefix-batch", help="Dispatch every prefix entry of a journal's recorded checkpoint plan, several at a time.")
+    batch = commands.add_parser("prefix-batch", help="Dispatch every prefix entry of a checkpoint plan, several at a time. The plan comes from a journal (--journal) or from files (--plan and --profile).")
     common(batch, label=False)
-    batch.add_argument("--journal", required=True, help="The review_steps journal; its checks stage must be recorded and its reconcile stage must not be.")
-    batch.add_argument("--index", required=True, help="index.json of the journal's source.")
+    batch.add_argument("--journal", help="The review_steps journal; its checks stage must be recorded and its reconcile stage must not be. The plan and the reader profile are the ones it records.")
+    batch.add_argument("--plan", help="Without a journal: a JSON array of {id, anchor: {block_id, quote}} entries, or a checks notes file with a checkpoint_plan. An entry whose mode is not fresh-prefix or bounded-request is left out. Needs --profile.")
+    batch.add_argument("--profile", help="With --plan: the reader profile every packet carries.")
+    batch.add_argument("--index", required=True, help="index.json of the source that the plan's anchors quote.")
     batch.add_argument("--jobs", type=int, default=BATCH_DEFAULT_JOBS, help=f"Readers called at the same time (default {BATCH_DEFAULT_JOBS}).")
     batch.add_argument("--only", metavar="ID,ID", help="Dispatch only these plan ids; the others keep their row in prefix-batch.json.")
 

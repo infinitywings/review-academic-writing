@@ -31,6 +31,17 @@
   - `assets/prompts/masked.txt` 在讲 `carry_memory` 的一段加了一句要求：每条笔记要脱离原文也能读懂，写明代词和 "the X" 指什么，缩写在笔记里第一次出现时写出全称。笔记上限不变，`memory_limit` 仍是 180。读者包自带的 `instructions` 字段没有改，以前保存的读者包照旧能重放。
   - `masked-reading.md`：开头写明只用于深入档、须由使用者提出；窗口一段改为每窗约 400 到 750 词；示例命令去掉 `--budget 250`。
   - **没有测过的：** 新旧窗口大小在测试集（`evals/`）上的对比没有跑，窗口放宽后读者的发现有没有变化，目前不知道。放宽后一次深入档运行能省多少时间也没有量过。
+- **读者脚本不依赖日志，也能在 Python 3.9 上运行。** 读者这一套（索引、前缀读者包、派发、遮罩读者）要按固定提交复制到另一个插件里。那个插件没有评审日志，测试跑在 Python 3.9 和 3.15 上。复制的是三个脚本加提示词：`scripts/review_packets.py`、`scripts/dispatch_reader.py`、`scripts/masked_reader.py`、`assets/prompts/`。以前这一套不能单独用：`dispatch_reader.py` 一加载就导入 `review_steps`，`prefix-batch` 只能从日志读计划，还有一行要 Python 3.10。
+  - **`dispatch_reader.py` 只在用到日志时才导入 `review_steps`。** 导入从文件开头移到 `prefix-batch --journal` 这一条路径里，其余子命令在没有 `review_steps.py` 的目录里都能运行。没有 `review_steps.py` 时给了 `--journal`，命令报错并说明改用 `--plan`。
+  - **`prefix-batch` 的计划可以来自日志，也可以来自文件。** 两种写法只能选一种：`--journal J --index I`（行为与以前相同），或 `--plan PLAN.json --profile PROFILE.json --index I`。两种都给、都不给、给了 `--plan` 没给 `--profile`、给了 `--journal` 又给 `--profile`，都报错并列出这两种写法。
+  - **计划文件的格式。** 一个 JSON 数组，或带 `checkpoint_plan` 的对象，所以 checks 笔记文件可以直接用。每个条目要有字符串 `id`（不能重复）和 `anchor: {block_id, quote}`，`block_id` 必须是索引里的块。`mode` 可以不写；写了但不是 `fresh-prefix` 或 `bounded-request` 的条目不派发，和日志那条路径的筛选相同。`reason` 等其他字段不读。计划有错时一个调用都不发，报错指出是哪个条目。读者画像不是非空的 JSON 对象时同样在调用之前报错。
+  - **计划读进来之后是同一段代码。** 先生成全部读者包再派发、标签、`kept` 和重跑、`--only` 留下的旧行的核对、并行、汇总，两种写法共用。
+  - **输出。** `prefix-batch.json` 和汇总在 `journal` 旁边多一个 `plan`：用哪种写法，哪个就是路径，另一个是 null。`snapshot_id` 两种写法都取自索引；日志那条路径原来取自开始回执，两者本来就必须相等。
+  - **`PREFIX_MODES` 移到 `review_packets.py`。** `review_steps.PREFIX_MODES` 仍在，是同一个对象。
+  - **Python 3.9。** `Runtime = ClaudeRuntime | CodexRuntime | HttpRuntime` 改为 `typing.Union`，原来的写法在 3.9 上导入时就报错。在本机的 Python 3.9.6 上跑测试时还发现一处行为不同：`--hedge-list` 的模式里带内联标志（如 `(?i)`、`(?m)`）时，3.11 起 `re` 直接报错，脚本靠这个报错拒绝；3.9 和 3.10 只给警告，标志会作用到内置的限定词模式上。现在把这个警告当作错误，各版本都拒绝。
+  - **测试：** 包内 386 个增加到 397 个，都在 `tests/test_dispatch_reader.py`。把三个脚本和 `assets/prompts/` 复制到临时目录，用 `python -I` 作为子进程对假端点运行 `prefix-batch --plan` 和 `prefix`，目录里没有 `review_steps.py`，两个命令都成功，`prefix-batch.json` 里每一行指向的文件都存在。`--plan` 写法：每个前缀条目都调用读者，非前缀模式的条目跳过，纯数组可用，重跑保留已通过的读者，`--only` 可用。各种拒绝情形都不发调用。另有一个语法检查：用 `ast` 解析三个脚本，遇到 `match` 语句、模块或类里值为名字之间用 `|` 连接的赋值、`isinstance(x, A | B)`、`zip(..., strict=...)`、`itertools.pairwise` 就失败，并指出文件和行号。日志写法原有的测试断言没有改；测试里建日志的辅助函数原来通过 `dr.rs` 取 `review_steps`，现在自己加载。
+  - **在哪些版本上跑过：** 包内测试在 Python 3.9.6、3.11.9、3.12.9、3.15.2 上都是 397 个通过（没有 spaCy，`OK (skipped=1)`）。`evals/tests` 在 3.15.2 上 16 个通过；在 3.9 上不通过，因为 `evals/planted.py` 用了 `Path.write_text(newline=...)`（3.10 起才有）。`evals/` 不在复制范围内，没有改。
+  - **没有验证的：** 没有对真实模型运行。语法检查只认上面列的五种写法，别的 3.10 以后才有的写法（比如新的标准库函数）要靠在 3.9 上实际跑测试才能发现。
 
 ### 并入服务器分支 `server-openai-endpoint`（原 0.21.0+server.1 至 server.4）
 

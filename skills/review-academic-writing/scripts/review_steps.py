@@ -74,7 +74,7 @@ DEPTHS = {
     "standard": ("masked reading",),
     "deep": (),
 }
-PREFIX_MODES = {"fresh-prefix", "bounded-request"}
+PREFIX_MODES = rp.PREFIX_MODES
 CHECKPOINT_MODES = {"full-context", "masked-sequential"} | PREFIX_MODES
 READER_EVIDENCE_KEYS = ("checkpoints", "branches", "observations")
 OBSERVATION_KINDS = {"absent_at_critical_use", "resolved_later", "needed_again", "lost_in_notes",
