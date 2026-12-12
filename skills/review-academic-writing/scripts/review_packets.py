@@ -90,6 +90,9 @@ LANGUAGE_PATHS_SHOWN = 5
 ATTEMPT_SUFFIXES = ("", "b", "c")
 # The index that dispatch_reader.py prefix-batch keeps in its events directory and notes_build.py reads.
 PREFIX_BATCH_FILE = "prefix-batch.json"
+# The checkpoint modes whose reader is given a prefix packet. dispatch_reader.py prefix-batch dispatches the plan entries
+# of these modes, and review_steps.py holds a checkpoint of either mode to its packet and observation.
+PREFIX_MODES = {"fresh-prefix", "bounded-request"}
 
 
 class ReviewDataError(ValueError):

@@ -1,3 +1,4 @@
+import ast
 import contextlib
 import http.server
 import importlib.util
@@ -5,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -26,6 +28,7 @@ def load(name):
 
 dr = load("dispatch_reader")
 rp, mr = dr.rp, dr.mr
+rs = load("review_steps")
 
 FAKE_CLAUDE = """#!{python}
 import json, pathlib, sys
@@ -1824,7 +1827,7 @@ class PrefixBatchTests(unittest.TestCase):
         text = {b["block_id"]: b["text"] for b in self.index["blocks"]}
         scope = {"task": "review", "included_block_ids": BATCH_INCLUDED, "reading_path": "linear", "extraction_notes": "plain",
                  "omissions": [{"block_id": b, "reason": "heading"} for b in text if b not in BATCH_INCLUDED]}
-        dr.rs.start_run(self.index, PROFILE, scope, journal)
+        rs.start_run(self.index, PROFILE, scope, journal)
         sid = self.index["snapshot_id"]
         notes = {
             "reading": {"snapshot_id": sid, "summary": "read", "paragraphs": [
@@ -1834,9 +1837,9 @@ class PrefixBatchTests(unittest.TestCase):
                  "evidence": [{"block_id": b, "quote": text[b][:10]}]} for b in BATCH_INCLUDED], "checkpoint_plan": plan, "candidates": [], "no_candidate": []},
             "reconcile": {"snapshot_id": sid, "summary": "no reader", "checkpoints": [], "no_checkpoints_reason": "no reader was run", "branches": [], "observations": [], "candidates": []},
         }
-        stages = [] if through is None else dr.rs.STAGES[: dr.rs.STAGES.index(through) + 1]
+        stages = [] if through is None else rs.STAGES[: rs.STAGES.index(through) + 1]
         for stage in stages:
-            dr.rs.record_stage(journal, self.index, stage, json.dumps(notes[stage]).encode("utf-8"))
+            rs.record_stage(journal, self.index, stage, json.dumps(notes[stage]).encode("utf-8"))
         return journal
 
     def batch(self, *extra, journal=None, events=None):
@@ -1969,6 +1972,241 @@ class PrefixBatchTests(unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         self.assertEqual([(r["label"], r["status"]) for r in self.entries()], [("S01b", "kept"), ("S01br1", "kept")])
         self.assertEqual(len(self.server.requests), 3)
+
+
+class PlanFileCase(unittest.TestCase):
+    """The reader endpoint, the index of BATCH_TEXT, and BATCH_PLAN and a reader profile as files: what prefix-batch needs when there is no journal."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.server = ReaderServer()
+        self.old_key = os.environ.get("LLM_API_KEY")
+        os.environ["LLM_API_KEY"] = API_KEY
+        self.config = self.root / "llm.json"
+        self.config.write_text(json.dumps({"base_url": self.server.base_url, "model": "fake-llm", "api_key_env": "LLM_API_KEY", "timeout_seconds": 30, "retry_backoff_seconds": 0.01}))
+        self.index = rp.build_index(BATCH_TEXT)
+        self.index_path = self.root / "index.json"
+        self.index_path.write_text(json.dumps(self.index))
+        self.profile_path = self.root / "profile.json"
+        self.profile_path.write_text(json.dumps(PROFILE))
+        self.plan_path = self.plan_file("plan.json", {"summary": "a checks notes file", "checkpoint_plan": BATCH_PLAN})
+        self.events = self.root / "events"
+
+    def tearDown(self):
+        self.server.close()
+        if self.old_key is None:
+            os.environ.pop("LLM_API_KEY", None)
+        else:
+            os.environ["LLM_API_KEY"] = self.old_key
+        self.tmp.cleanup()
+
+    def plan_file(self, name, value):
+        path = self.root / name
+        path.write_text(json.dumps(value))
+        return path
+
+    def shared_options(self):
+        return ["--runtime", "http", "--config", str(self.config), "--events", str(self.events), "--index", str(self.index_path)]
+
+
+class PlanFileBatchTests(PlanFileCase):
+    def batch(self, *extra, plan=None, source=None):
+        source = ["--plan", str(plan or self.plan_path), "--profile", str(self.profile_path)] if source is None else source
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = dr.main(["prefix-batch", *self.shared_options(), *source, *extra])
+        return code, out.getvalue(), err.getvalue()
+
+    def stored(self):
+        return json.loads((self.events / "prefix-batch.json").read_text())
+
+    def refused(self, message, *extra, plan=None, source=None):
+        code, out, err = self.batch(*extra, plan=plan, source=source)
+        self.assertEqual(code, 2, out + err)
+        error = json.loads(err)["error"]
+        self.assertEqual(error["code"], "dispatch_error")
+        self.assertIn(message, error["message"])
+        self.assertEqual(self.server.requests, [], "a refused batch calls no reader")
+        self.assertEqual([p.name for p in self.events.iterdir()], [], "a refused batch writes no packet")
+
+    def test_a_reader_is_called_for_every_prefix_entry_of_a_checks_notes_file(self):
+        code, out, err = self.batch("--jobs", "1")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.server.requests, ["B0003", "B0005", "B0007"], "M01 is masked-sequential, so no reader is called for it")
+        batch = self.stored()
+        self.assertEqual((batch["journal"], batch["plan"], batch["snapshot_id"]), (None, str(self.plan_path), self.index["snapshot_id"]))
+        self.assertEqual([(r["plan_id"], r["label"], r["status"], r["issue_count"]) for r in batch["entries"]], [("S01", "S01", "ok", 1), ("S02", "S02", "ok", 0), ("S03", "S03", "ok", 0)])
+        packet = json.loads((self.events / "S02.packet.json").read_text())
+        self.assertTrue(packet["visible_text"].endswith("\n\nEach feeder had one sensor."))
+        self.assertEqual(packet["profile"], PROFILE)
+        summary = json.loads((self.events / "summary.json").read_text())
+        self.assertEqual((summary["ok"], summary["outcome"], summary["journal"], summary["plan"]), (True, "3 of 3 prefix readers passed check-observation.", None, str(self.plan_path)))
+        self.assertEqual(summary["entries"], batch["entries"])
+
+    def test_a_bare_array_works_and_an_entry_without_a_mode_is_a_prefix_entry(self):
+        plan = self.plan_file("bare.json", [{"id": "A1", "anchor": BATCH_PLAN[0]["anchor"]}, {"id": "A2", "anchor": BATCH_PLAN[2]["anchor"], "mode": "full-context"},
+                                            {"id": "A3", "anchor": BATCH_PLAN[1]["anchor"], "mode": "bounded-request", "note": "any other key is ignored"}])
+        code, out, err = self.batch("--jobs", "1", plan=plan)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.server.requests, ["B0003", "B0005"])
+        self.assertEqual([(r["plan_id"], r["status"]) for r in self.stored()["entries"]], [("A1", "ok"), ("A3", "ok")])
+
+    def test_a_rerun_keeps_the_accepted_readers(self):
+        self.server.bad_blocks = {"B0005"}
+        code, out, err = self.batch()
+        self.assertEqual(code, 1, out + err)
+        self.assertEqual(len(self.server.requests), 5)
+        self.server.bad_blocks = set()
+        code, out, err = self.batch()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.server.requests[5:], ["B0005"], "only the failed entry is called again")
+        self.assertEqual([(r["label"], r["status"]) for r in self.stored()["entries"]], [("S01", "kept"), ("S02r1", "ok"), ("S03", "kept")])
+
+    def test_only_dispatches_the_named_entries_and_keeps_the_other_rows(self):
+        code, out, err = self.batch("--only", "S01")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.server.requests, ["B0003"])
+        self.assertEqual([(r["plan_id"], r["status"]) for r in self.stored()["entries"]], [("S01", "ok"), ("S02", "not_run"), ("S03", "not_run")])
+        code, out, err = self.batch("--only", "S03")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.server.requests, ["B0003", "B0007"])
+        self.assertEqual([(r["plan_id"], r["status"]) for r in self.stored()["entries"]], [("S01", "ok"), ("S02", "not_run"), ("S03", "ok")])
+
+    def test_the_plan_comes_from_a_journal_or_from_files_and_not_both(self):
+        forms = "Give exactly one of the two forms: --journal J --index I, or --plan PLAN.json --profile PROFILE.json --index I."
+        plan, profile, journal = str(self.plan_path), str(self.profile_path), str(self.root / "journal")
+        for source in (["--journal", journal, "--plan", plan, "--profile", profile], [], ["--plan", plan], ["--journal", journal, "--profile", profile], ["--profile", profile]):
+            with self.subTest(source=source[::2]):
+                self.refused(forms, source=source)
+
+    def test_a_malformed_plan_is_refused_before_any_call(self):
+        first, second = BATCH_PLAN[0], BATCH_PLAN[1]
+        cases = [
+            ([first, {**second, "id": "S01"}], "the id 'S01' names more than one entry (entry 2 repeats it)"),
+            ([first, {"id": "S02", "mode": "fresh-prefix"}], "Plan entry S02: it needs an anchor {block_id, quote} of two strings."),
+            ([first, {**second, "anchor": {"block_id": "B0005"}}], "Plan entry S02: it needs an anchor {block_id, quote} of two strings."),
+            ([first, {**second, "anchor": {"block_id": "B0099", "quote": "Each feeder"}}], "Plan entry S02: anchor.block_id 'B0099' is not a block of the index."),
+            ([first, {"anchor": second["anchor"]}], "entry 2 must be an object with a string id and an anchor {block_id, quote}."),
+            ([first, "S02"], "entry 2 must be an object with a string id and an anchor {block_id, quote}."),
+            ([first, {**second, "anchor": {"block_id": "B0005", "quote": "The sensor logged a tag."}}],
+             "Plan entry S02: The anchor quote occurs 2 times in B0005, so it does not say where the reader stops; lengthen the quote so that it names one place. No reader was called."),
+            ([{**first, "id": "S 1"}], "Plan entry 'S 1': the id labels the call files"),
+            ([BATCH_PLAN[2]], "has no fresh-prefix or bounded-request entry to dispatch."),
+            ({"plan": BATCH_PLAN}, "must hold a JSON array of plan entries, or an object whose checkpoint_plan is that array"),
+        ]
+        for number, (plan, message) in enumerate(cases):
+            with self.subTest(message=message):
+                self.refused(message, plan=self.plan_file(f"bad{number}.json", plan))
+
+    def test_only_and_the_profile_are_checked_before_any_call(self):
+        self.refused(f"--only names M01; the prefix entries of the plan in {self.plan_path} are: S01, S02, S03.", "--only", "M01")
+        self.profile_path.write_text("{}")
+        self.refused(f"--profile {self.profile_path}: profile must be a nonempty JSON object of reader assumptions.")
+
+
+READER_SET = ("review_packets.py", "dispatch_reader.py", "masked_reader.py")
+
+
+class StandaloneReaderSetTests(PlanFileCase):
+    """The three reader scripts and the prompt files, copied out of the package, run by themselves: no review_steps.py, no journal."""
+
+    def setUp(self):
+        super().setUp()
+        self.copy = self.root / "copy"
+        (self.copy / "scripts").mkdir(parents=True)
+        for name in READER_SET:
+            shutil.copy(SCRIPTS / name, self.copy / "scripts" / name)
+        shutil.copytree(SCRIPTS.parent / "assets" / "prompts", self.copy / "assets" / "prompts")
+
+    def dispatch(self, command, *argv):
+        return subprocess.run([sys.executable, "-I", str(self.copy / "scripts" / "dispatch_reader.py"), command, *self.shared_options(), *argv],
+                              capture_output=True, text=True, timeout=120, cwd=self.root)
+
+    def test_prefix_batch_and_prefix_run_without_review_steps(self):
+        self.assertEqual(sorted(p.name for p in (self.copy / "scripts").iterdir()), sorted(READER_SET))
+        run = self.dispatch("prefix-batch", "--plan", str(self.plan_path), "--profile", str(self.profile_path))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        entries = json.loads((self.events / "prefix-batch.json").read_text())["entries"]
+        self.assertEqual([(r["plan_id"], r["status"]) for r in entries], [("S01", "ok"), ("S02", "ok"), ("S03", "ok")])
+        for row in entries:
+            self.assertTrue(Path(row["packet_path"]).is_file() and Path(row["observation_path"]).is_file(), row)
+        run = self.dispatch("prefix", "--profile", str(self.profile_path), "--through-block", "B0003")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertTrue((self.events / "P01.observation.json").is_file())
+        self.assertEqual(len(self.server.requests), 4)
+
+    def test_the_journal_form_says_what_it_needs_when_review_steps_is_absent(self):
+        run = self.dispatch("prefix-batch", "--journal", str(self.root / "journal"))
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        error = json.loads(run.stderr)["error"]
+        self.assertEqual(error["code"], "dispatch_error")
+        self.assertIn("--journal needs review_steps.py beside this script", error["message"])
+        self.assertIn("--plan PLAN.json --profile PROFILE.json", error["message"])
+        self.assertEqual(self.server.requests, [])
+
+
+def beyond_python39(source, name):
+    """What Python 3.9 cannot run in `source`, one "file:line: construct" string each.
+
+    The reader scripts are copied into a plugin whose tests run on Python 3.9. Annotations are
+    never evaluated (the scripts import annotations from __future__), so `str | None` in a
+    signature is fine; the same expression as a value is not.
+    """
+    try:
+        tree = ast.parse(source, filename=name)
+    except SyntaxError as exc:
+        return [f"{name}:{exc.lineno}: does not parse on Python {sys.version_info.major}.{sys.version_info.minor} ({exc.msg})"]
+
+    def names_joined_by_bar(node):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return names_joined_by_bar(node.left) and names_joined_by_bar(node.right)
+        return isinstance(node, ast.Name) or (isinstance(node, ast.Constant) and node.value is None)
+
+    found = []
+    for scope in [tree, *(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef))]:
+        for statement in scope.body:
+            value = statement.value if isinstance(statement, (ast.Assign, ast.AnnAssign)) else None
+            if isinstance(value, ast.BinOp) and names_joined_by_bar(value):
+                found.append((statement.lineno, "an assignment whose value joins names with | (a union of types needs typing.Union; a union of sets, .union())"))
+    for node in ast.walk(tree):
+        if isinstance(node, getattr(ast, "Match", ())):
+            found.append((node.lineno, "a match statement"))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in ("isinstance", "issubclass") and len(node.args) == 2 and isinstance(node.args[1], ast.BinOp) and isinstance(node.args[1].op, ast.BitOr):
+                found.append((node.lineno, f"{node.func.id}(x, A | B); pass a tuple of types"))
+            elif node.func.id == "zip" and any(keyword.arg == "strict" for keyword in node.keywords):
+                found.append((node.lineno, "zip(..., strict=...)"))
+        elif isinstance(node, ast.Attribute) and node.attr == "pairwise" and isinstance(node.value, ast.Name) and node.value.id == "itertools":
+            found.append((node.lineno, "itertools.pairwise"))
+        elif isinstance(node, ast.ImportFrom) and node.module == "itertools" and any(alias.name == "pairwise" for alias in node.names):
+            found.append((node.lineno, "itertools.pairwise"))
+    return [f"{name}:{line}: {what}" for line, what in sorted(found)]
+
+
+class Python39SyntaxTests(unittest.TestCase):
+    def test_the_reader_scripts_use_nothing_newer_than_python_39(self):
+        found = [line for name in READER_SET for line in beyond_python39((SCRIPTS / name).read_text(encoding="utf-8"), f"scripts/{name}")]
+        self.assertEqual(found, [], "The reader scripts must run on Python 3.9:\n" + "\n".join(found))
+
+    def test_the_check_names_the_line_of_each_construct(self):
+        samples = {
+            "match": (2, "import sys\nmatch sys.argv:\n    case _:\n        pass\n"),
+            "union at module level": (4, "class A: pass\nclass B: pass\n\nBoth = A | B | None\n"),
+            "union in a class body": (2, "class A:\n    kind = int | None\n"),
+            "isinstance": (2, "def f(x):\n    return isinstance(x, int | str)\n"),
+            "zip": (1, "pairs = list(zip([1], [2], strict=True))\n"),
+            "pairwise as an attribute": (3, "import itertools\n\nsteps = list(itertools.pairwise([1, 2, 3]))\n"),
+            "pairwise imported": (1, "from itertools import chain, pairwise\n"),
+        }
+        for construct, (line, source) in samples.items():
+            with self.subTest(construct=construct):
+                found = beyond_python39(source, "sample.py")
+                self.assertEqual(len(found), 1, found)
+                self.assertTrue(found[0].startswith(f"sample.py:{line}: "), found)
+        allowed = ("from __future__ import annotations\nimport re\n\nFLAGS = re.I | re.S\nKINDS = {'a'} | {'b'}\n\n\n"
+                   "def f(x: int | None, y: dict[str, int] | None = None) -> str | None:\n    merged = {'a': 1} | (y or {})\n    return str(x | 1) if isinstance(x, (int, bool)) else None\n")
+        self.assertEqual(beyond_python39(allowed, "sample.py"), [])
 
 
 if __name__ == "__main__":
