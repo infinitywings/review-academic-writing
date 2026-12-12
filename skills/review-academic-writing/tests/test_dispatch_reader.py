@@ -1,5 +1,7 @@
 import ast
+import base64
 import contextlib
+import hashlib
 import http.server
 import importlib.util
 import io
@@ -8,12 +10,14 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import zlib
 
 sys.dont_write_bytecode = True
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -46,6 +50,25 @@ envelope = {{"type": "result", "subtype": "success", "is_error": False, "result"
             "session_id": f"sess{{n + 1:04d}}-0000-0000", "total_cost_usd": 0.1,
             "usage": {{"input_tokens": 2, "cache_creation_input_tokens": 100, "output_tokens": 50}},
             "modelUsage": {{"claude-fake-1": {{"costUSD": 0.1}}}}, "permission_denials": []}}
+if "--input-format" in sys.argv:
+    lines = prompt.splitlines()
+    message = json.loads(lines[0])
+    content = message["message"]["content"]
+    assert len(lines) == 1 and message["type"] == "user" and message["message"]["role"] == "user" and message["parent_tool_use_id"] is None, "stream-json input shape"
+    assert content[0]["type"] == "text" and len(content) > 1, "a text block, then the images"
+    assert all(b["type"] == "image" and b["source"]["type"] == "base64" for b in content[1:]), "image blocks"
+    entry = result if isinstance(result, dict) else {{"result": result}}
+    print(json.dumps({{"type": "system", "subtype": "init", "session_id": envelope["session_id"], "tools": []}}))
+    print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "a body the record must not keep"}}]}}}}))
+    print(json.dumps({{"type": "system", "subtype": "post_turn_summary"}}))
+    if not entry.get("no_result"):
+        failed = bool(entry.get("is_error"))
+        # A raw U+2028 inside the line: a line break to str.splitlines, plain text to JSON.
+        envelope.update(result=entry["result"], is_error=failed, subtype="error_during_execution" if failed else "success", uuid="a\\u2028b")
+        sys.stdout.flush()
+        sys.stdout.buffer.write(json.dumps(envelope, ensure_ascii=False).encode("utf-8") + b"\\n")
+    print(json.dumps({{"type": "rate_limit_event"}}))
+    sys.exit(0)
 print(json.dumps(envelope))
 """
 
@@ -136,6 +159,64 @@ def masked_response(notes, gist="Counts.", action=("advance", None), claim_sourc
         "carry_memory": {"gist": gist, "notes": list(notes), "dropped": []},
         "source_recognition": {"recognized": False, "description": ""},
     })
+
+
+def png_bytes(shade=0, width=3, height=2):
+    """A valid grayscale PNG, built here so the repository holds no binary fixture."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = b"".join(b"\x00" + bytes([shade]) * width for _ in range(height))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+JPEG_BYTES = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00 not a whole picture; only the first bytes are read"
+VISUAL_PROMPT = "Look at the pages and say whether the figure sits beside its caption."
+VISUAL_PACKET = {"question": "Is the caption beside the figure?", "pages": [1, 2]}
+VISUAL_ANSWER = {"verdict": "beside", "pages": [1]}
+
+
+class VisualFiles:
+    """The files one visual call needs, under `root`: a prompt, a packet, a PNG and a JPEG."""
+
+    def __init__(self, root, prompt=VISUAL_PROMPT):
+        self.prompt = root / "visual-prompt.txt"
+        self.prompt.write_text(prompt + "\n")
+        self.packet = root / "visual-packet.json"
+        self.packet.write_text(json.dumps(VISUAL_PACKET) + "\n")
+        self.images = [root / "page-1.png", root / "page-2.jpg"]
+        self.images[0].write_bytes(png_bytes(shade=200))
+        self.images[1].write_bytes(JPEG_BYTES)
+        self.out = root / "visual-answer.json"
+        # The text every runtime is sent: the prompt, a blank line, the packet file's bytes.
+        self.text = prompt + "\n\n" + self.packet.read_text()
+
+    def argv(self, events, *extra, images=None, out=None):
+        return ["visual", "--events", str(events), "--prompt-file", str(self.prompt), "--packet", str(self.packet),
+                "--image", *(str(i) for i in (self.images if images is None else images)), "--out", str(out or self.out), *extra]
+
+    def provenance_rows(self):
+        return [{"path": str(i), "sha256": hashlib.sha256(i.read_bytes()).hexdigest(), "bytes": i.stat().st_size, "media_type": m}
+                for i, m in zip(self.images, ("image/png", "image/jpeg"))]
+
+
+def statuses(events, name="summary.json"):
+    return [(r["label"], r["status"]) for r in json.loads((events / name).read_text())["calls"]]
+
+
+class ImageInputTests(unittest.TestCase):
+    def test_the_media_type_comes_from_the_first_bytes(self):
+        self.assertEqual(dr.media_type(png_bytes()[:12]), "image/png")
+        self.assertEqual(dr.media_type(JPEG_BYTES[:12]), "image/jpeg")
+        self.assertEqual(dr.media_type(b"GIF89a\x01\x00\x01\x00\x00\x00"), "image/gif")
+        self.assertEqual(dr.media_type(b"GIF87a\x01\x00\x01\x00\x00\x00"), "image/gif")
+        self.assertEqual(dr.media_type(b"RIFF\x24\x00\x00\x00WEBP"), "image/webp")
+        self.assertIsNone(dr.media_type(b"RIFF\x24\x00\x00\x00WAVE"))
+        self.assertIsNone(dr.media_type(b"%PDF-1.7\n%\xe2\xe3"))
+        self.assertIsNone(dr.media_type(b""))
+
+    def test_no_images_reads_nothing(self):
+        self.assertEqual(dr.read_images(None), [])
+        self.assertEqual(dr.read_images([]), [])
 
 
 class DispatchReaderTests(unittest.TestCase):
@@ -1091,6 +1172,154 @@ class DispatchReaderTests(unittest.TestCase):
 # ---------------------------------------------------------------- codex runtime
 
 
+    # ------------------------------------------------------------ images
+
+    def stream_message(self, number):
+        return json.loads(self.prompt(number))
+
+    def sent_images(self, number):
+        return [(b["source"]["media_type"], base64.b64decode(b["source"]["data"])) for b in self.stream_message(number)["message"]["content"][1:]]
+
+    def test_visual_sends_the_images_to_claude_as_one_stream_json_message(self):
+        files = VisualFiles(self.root)
+        self.responses(json.dumps(VISUAL_ANSWER))
+        code, out, err = self.main(files.argv(self.events, "--require", "verdict", "pages", "--model", "claude-fake-1"))
+        self.assertEqual(code, 0, err)
+        argv = json.loads((self.fake / "prompts" / "1.argv.json").read_text())
+        self.assertEqual(argv, [str(self.fake / "claude"), *dr.RUNTIME_FLAGS, "--system-prompt", dr.SYSTEM_PROMPTS["visual"],
+                                "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--model", "claude-fake-1"])
+        message = self.stream_message(1)
+        self.assertEqual(message["message"]["content"][0], {"type": "text", "text": files.text})
+        self.assertEqual(self.sent_images(1), [("image/png", files.images[0].read_bytes()), ("image/jpeg", files.images[1].read_bytes())])
+        self.assertEqual(json.loads(files.out.read_text()), VISUAL_ANSWER)
+        self.assertEqual((self.events / "V01.prompt.txt").read_text(), files.text)
+        provenance = json.loads((self.events / "V01.provenance.json").read_text())
+        self.assertEqual(provenance["images"], files.provenance_rows())
+        self.assertEqual(provenance["prompt_sha256"], hashlib.sha256(files.text.encode()).hexdigest())
+        self.assertEqual((provenance["cost_usd"], provenance["session_id"], provenance["model_usage"], provenance["output_tokens"]), (0.1, "sess0001-0000-0000", ["claude-fake-1"], 50))
+        record = json.loads((self.events / "V01.cli.json").read_text())
+        self.assertEqual((record["type"], record["result"]), ("result", json.dumps(VISUAL_ANSWER)))
+        self.assertEqual(record["stream_events"], [{"type": "system", "subtype": "init"}, {"type": "assistant", "subtype": None},
+                                                   {"type": "system", "subtype": "post_turn_summary"}, {"type": "rate_limit_event", "subtype": None}])
+        self.assertNotIn("must not keep", (self.events / "V01.cli.json").read_text())
+        self.assertEqual(sorted(p.name for p in self.events.iterdir()),
+                         ["V01.cli.json", "V01.prompt.txt", "V01.provenance.json", "V01.response.json", "V01.response.raw", "summary.json"], "the images are not copied")
+        summary = json.loads((self.events / "summary.json").read_text())
+        self.assertEqual((summary["command"], summary["ok"], summary["label"], summary["out"], summary["images"]), ("visual", True, "V01", str(files.out), 2))
+        self.assertEqual(summary["totals"]["cost_usd"], 0.1)
+
+    def test_without_images_the_claude_command_line_and_stdin_are_unchanged(self):
+        packet_path, observation = self.prefix_observation(TEXT, "Counts of agreement rose.")
+        self.responses(json.dumps(observation))
+        code, out, err = self.main(["prefix", "--events", str(self.events), "--packet", str(packet_path), "--label", "P1"])
+        self.assertEqual(code, 0, err)
+        argv = json.loads((self.fake / "prompts" / "1.argv.json").read_text())
+        self.assertEqual(argv, [str(self.fake / "claude"), *dr.RUNTIME_FLAGS, "--system-prompt", dr.SYSTEM_PROMPTS["reader"], "--output-format", "json"])
+        self.assertNotIn("--input-format", argv)
+        self.assertEqual(self.prompt(1), (self.events / "P1.prompt.txt").read_text())
+        self.assertEqual(json.loads((self.events / "P1.provenance.json").read_text())["images"], [])
+        self.assertNotIn("stream_events", json.loads((self.events / "P1.cli.json").read_text()))
+
+    def test_a_stream_without_a_usable_result_is_a_failed_call(self):
+        files = VisualFiles(self.root)
+        good = json.dumps(VISUAL_ANSWER)
+        cases = [("no result event", {"no_result": True}, "claude printed no result event"),
+                 ("is_error", {"result": good, "is_error": True}, "claude reported a failed turn"),
+                 ("image refused", json.dumps({"verdict": "Image could not be processed", "pages": []}), "the model did not see the image")]
+        self.responses(*(entry for _name, bad, _why in cases for entry in (bad, good)))
+        for number, (name, _bad, why) in enumerate(cases):
+            with self.subTest(case=name):
+                events, answer = self.root / f"events-{number}", self.root / f"answer-{number}.json"
+                code, out, err = self.main(files.argv(events, "--require", "verdict", out=answer))
+                self.assertEqual(code, 0, err)
+                self.assertEqual(statuses(events), [("V01", "invalid_format"), ("V01b", "ok")])
+                self.assertIn(why, json.loads((events / "V01.provenance.json").read_text())["parse_error"])
+                self.assertFalse((events / "V01.response.json").exists(), "a failed call leaves no parsed answer")
+                self.assertEqual(json.loads(answer.read_text()), VISUAL_ANSWER)
+                self.assertEqual(self.sent_images(2 * number + 2), self.sent_images(2 * number + 1), "the correction resends the images")
+
+    def test_a_visual_answer_without_a_required_key_is_corrected_with_the_same_images(self):
+        files = VisualFiles(self.root)
+        self.responses(json.dumps({"pages": [1]}), json.dumps(VISUAL_ANSWER))
+        code, out, err = self.main(files.argv(self.events, "--require", "verdict", "--require", "pages"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(statuses(self.events), [("V01", "invalid_format"), ("V01b", "ok")])
+        self.assertIn("missing: verdict", (self.events / "V01.invalid-reason.txt").read_text())
+        text = self.stream_message(2)["message"]["content"][0]["text"]
+        self.assertIn("Format note from the controller", text)
+        self.assertTrue(text.startswith(VISUAL_PROMPT + "\n\nFormat note") and text.endswith(files.packet.read_text()))
+        expected = [("image/png", files.images[0].read_bytes()), ("image/jpeg", files.images[1].read_bytes())]
+        self.assertEqual((self.sent_images(1), self.sent_images(2)), (expected, expected))
+        self.assertEqual(json.loads((self.events / "V01b.provenance.json").read_text())["images"], files.provenance_rows())
+        self.assertEqual(json.loads(files.out.read_text()), VISUAL_ANSWER)
+        self.assertEqual(json.loads((self.events / "summary.json").read_text())["label"], "V01b")
+
+    def test_a_visual_answer_in_another_language_is_corrected(self):
+        files = VisualFiles(self.root)
+        self.responses(json.dumps({"verdict": "图在说明旁边", "pages": [1]}, ensure_ascii=False), json.dumps(VISUAL_ANSWER))
+        code, out, err = self.main(files.argv(self.events, "--require", "verdict"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(statuses(self.events), [("V01", "invalid_language"), ("V01b", "ok")])
+        self.assertEqual(json.loads(files.out.read_text()), VISUAL_ANSWER)
+
+    def test_visual_stops_after_two_corrections_and_writes_no_answer(self):
+        files = VisualFiles(self.root)
+        self.responses(*[json.dumps({"pages": []})] * 3)
+        code, out, err = self.main(files.argv(self.events, "--require", "verdict"))
+        self.assertEqual(code, 1)
+        self.assertEqual(statuses(self.events), [("V01", "invalid_format"), ("V01b", "invalid_format"), ("V01c", "invalid_format")])
+        self.assertFalse(files.out.exists())
+        summary = json.loads((self.events / "summary.json").read_text())
+        self.assertEqual((summary["ok"], summary["images"]), (False, 2))
+
+    def test_visual_refuses_unusable_images_and_an_existing_out_before_any_call(self):
+        files = VisualFiles(self.root)
+        text = self.root / "notes.png"
+        text.write_text("not an image, whatever its name says")
+        huge = self.root / "huge.png"
+        with huge.open("wb") as handle:
+            handle.write(png_bytes())
+            handle.truncate(dr.MAX_IMAGE_BYTES + 1)
+        existing = self.root / "existing.json"
+        existing.write_text("{}")
+        cases = [("not an image", {"images": [files.images[0], text]}, "notes.png is not a PNG, JPEG, GIF, or WebP image"),
+                 ("too large", {"images": [huge]}, f"the limit is {dr.MAX_IMAGE_BYTES} bytes (10 MB) per image"),
+                 ("too many", {"images": [files.images[0]] * (dr.MAX_IMAGES + 1)}, f"{dr.MAX_IMAGES + 1} images given; one call takes at most {dr.MAX_IMAGES}"),
+                 ("missing", {"images": [self.root / "absent.png"]}, "Cannot read image"),
+                 ("out exists", {"out": existing}, "Refusing to overwrite")]
+        for name, changes, message in cases:
+            with self.subTest(case=name):
+                code, out, err = self.main(files.argv(self.events, **changes))
+                self.assertEqual(code, 2, out)
+                error = json.loads(err)["error"]
+                self.assertEqual(error["code"], "dispatch_error")
+                self.assertIn(message, error["message"])
+        self.assertFalse((self.fake / "counter.txt").exists(), "no call was made")
+        self.assertEqual(list(self.events.iterdir()), [], "nothing was written for a refused call")
+        self.assertFalse(files.out.exists())
+        self.assertEqual(existing.read_text(), "{}")
+
+    def test_twenty_images_are_accepted(self):
+        files = VisualFiles(self.root)
+        self.responses(json.dumps(VISUAL_ANSWER))
+        code, out, err = self.main(files.argv(self.events, images=[files.images[0]] * dr.MAX_IMAGES))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.sent_images(1)), dr.MAX_IMAGES)
+
+    def test_visual_runs_from_a_copy_of_the_three_reader_scripts(self):
+        files = VisualFiles(self.root)
+        copy = self.root / "copy" / "scripts"
+        copy.mkdir(parents=True)
+        for name in READER_SET:
+            shutil.copy(SCRIPTS / name, copy / name)
+        self.responses(json.dumps(VISUAL_ANSWER))
+        run = subprocess.run([sys.executable, "-I", str(copy / "dispatch_reader.py"), *files.argv(self.events, "--require", "verdict"), "--claude", str(self.fake / "claude"), "--model", "default"],
+                             capture_output=True, text=True, timeout=120, cwd=self.root)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(json.loads(files.out.read_text()), VISUAL_ANSWER)
+        self.assertEqual(len(self.sent_images(1)), 2)
+
+
 class CodexRuntimeTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1189,6 +1418,46 @@ class CodexRuntimeTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------- http runtime
+
+
+    def test_visual_over_codex_names_each_image_and_the_prompt_still_arrives(self):
+        files = VisualFiles(self.root)
+        self.responses({"text": json.dumps({"pages": [1]})}, {"text": json.dumps(VISUAL_ANSWER)})
+        code, out, err = self.main(files.argv(self.events, "--runtime", "codex", "--model", "gpt-fake", "--effort", "low", "--require", "verdict"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(statuses(self.events), [("V01", "invalid_format"), ("V01b", "ok")])
+        expected = [str(self.fake / "codex"), *dr.CODEX_FLAGS, "-i", str(files.images[0]), "-i", str(files.images[1]),
+                    "--model", "gpt-fake", "-c", 'model_reasoning_effort="low"', "--", "-"]
+        for number in (1, 2):
+            self.assertEqual(json.loads((self.fake / "codex-prompts" / f"{number}.argv.json").read_text()), expected, "the correction names the images again")
+        self.assertEqual((self.fake / "codex-prompts" / "1.txt").read_text(), dr.SYSTEM_PROMPTS["visual"] + "\n\n" + files.text)
+        self.assertIn("Format note from the controller", (self.fake / "codex-prompts" / "2.txt").read_text())
+        self.assertEqual(json.loads(files.out.read_text()), VISUAL_ANSWER)
+        provenance = json.loads((self.events / "V01b.provenance.json").read_text())
+        self.assertEqual(provenance["images"], files.provenance_rows())
+        self.assertEqual(provenance["command"], expected)
+
+    def test_codex_with_the_default_model_still_ends_the_image_list_before_the_prompt(self):
+        files = VisualFiles(self.root)
+        self.responses({"text": json.dumps(VISUAL_ANSWER)})
+        code, out, err = self.main(files.argv(self.events, "--runtime", "codex"))
+        self.assertEqual(code, 0, err)
+        argv = json.loads((self.fake / "codex-prompts" / "1.argv.json").read_text())
+        self.assertEqual(argv[8:], ["-i", str(files.images[0]), "-i", str(files.images[1]), "--", "-"])
+
+    def test_without_images_the_codex_command_line_is_unchanged(self):
+        self.responses({"text": self.audit_response()})
+        code, out, err = self.main(["audit", "--runtime", "codex", "--events", str(self.events), "--input", str(self.audit_input()), "--out", str(self.root / "audit.json")])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads((self.fake / "codex-prompts" / "1.argv.json").read_text()), [str(self.fake / "codex"), *dr.CODEX_FLAGS, "-"])
+        self.assertEqual(json.loads((self.events / "C01.provenance.json").read_text())["images"], [])
+
+    def test_visual_over_codex_refuses_a_file_that_is_not_an_image_before_any_call(self):
+        files = VisualFiles(self.root)
+        code, out, err = self.main(files.argv(self.events, "--runtime", "codex", images=[files.packet]))
+        self.assertEqual(code, 2, out)
+        self.assertIn("is not a PNG, JPEG, GIF, or WebP image", json.loads(err)["error"]["message"])
+        self.assertFalse((self.fake / "codex-counter.txt").exists())
 
 
 API_KEY = "sk-test-secret-0000"
@@ -1712,6 +1981,69 @@ class HttpRuntimeTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------- prefix-batch
+
+    # ------------------------------------------------------------ images
+
+    def visual(self, files, *extra, **changes):
+        return self.main(files.argv(self.events, "--runtime", "http", "--config", str(self.config), *extra, **changes))
+
+    def test_visual_over_http_sends_the_text_and_one_data_url_per_image(self):
+        files = VisualFiles(self.root, prompt=VISUAL_PROMPT + " The page prints <think> as text.")
+        self.server.script = [completion(json.dumps({"pages": [1]})), completion(json.dumps(VISUAL_ANSWER), 2)]
+        code, out, err = self.visual(files, "--require", "verdict")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(statuses(self.events), [("V01", "invalid_format"), ("V01b", "ok")])
+        urls = [{"type": "image_url", "image_url": {"url": f"data:{kind};base64,{base64.b64encode(image.read_bytes()).decode()}"}}
+                for image, kind in zip(files.images, ("image/png", "image/jpeg"))]
+        first = self.server.requests[0]["body"]["messages"]
+        self.assertEqual(first[0], {"role": "system", "content": dr.SYSTEM_PROMPTS["visual"]})
+        self.assertEqual(first[1], {"role": "user", "content": [{"type": "text", "text": files.text.replace("<think>", "‹think›")}, *urls]})
+        self.assertEqual((self.events / "V01.prompt.txt").read_text(), files.text, "the prompt file keeps the text as it was written")
+        second = self.user_prompt(2)
+        self.assertIn("Format note from the controller", second[0]["text"])
+        self.assertEqual(second[1:], urls, "the correction resends the images")
+        self.assertEqual(json.loads(files.out.read_text()), VISUAL_ANSWER)
+        provenance = self.provenance("V01b")
+        self.assertEqual(provenance["images"], files.provenance_rows())
+        self.assertEqual(provenance["control_tokens"]["shielded"], 1)
+        self.assertNotIn(base64.b64encode(files.images[0].read_bytes()).decode(), "".join(p.read_text() for p in self.events.iterdir()), "the images are not copied into the events directory")
+
+    def test_without_images_the_user_content_is_the_plain_string(self):
+        self.server.script = [completion(json.dumps(self.observation))]
+        code, out, err = self.prefix()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.user_prompt(1), (self.events / "P1.prompt.txt").read_text())
+        self.assertEqual(self.provenance("P1")["images"], [])
+
+    def test_visual_schema_is_sent_when_the_config_asks_for_json_schema(self):
+        files = VisualFiles(self.root)
+        schema = {"type": "object", "properties": {"verdict": {"type": "string"}, "pages": {"type": "array", "items": {"type": "integer"}}}, "required": ["verdict", "pages"], "additionalProperties": False}
+        schema_path = self.root / "visual-schema.json"
+        schema_path.write_text(json.dumps(schema))
+        self.write_config(json_schema=True)
+        self.server.script = [completion(json.dumps(VISUAL_ANSWER))]
+        code, out, err = self.visual(files, "--schema", str(schema_path))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.server.requests[0]["body"]["response_format"], {"type": "json_schema", "json_schema": {"name": "response", "schema": schema, "strict": True}})
+        self.assertEqual(json.loads((self.events / "V01.schema.json").read_text()), schema)
+        self.write_config()
+        self.server.script.append(completion(json.dumps(VISUAL_ANSWER), 2))
+        code, out, err = self.visual(files, "--schema", str(schema_path), out=self.root / "second.json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.server.requests[1]["body"]["response_format"], {"type": "json_object"})
+        self.assertFalse((self.events / "V02.schema.json").exists())
+
+    def test_visual_over_http_refuses_unusable_input_before_any_request(self):
+        files = VisualFiles(self.root)
+        files.out.write_text("{}")
+        code, out, err = self.visual(files)
+        self.assertEqual(code, 2, out)
+        self.assertIn("Refusing to overwrite", json.loads(err)["error"]["message"])
+        code, out, err = self.visual(files, images=[files.prompt], out=self.root / "other.json")
+        self.assertEqual(code, 2, out)
+        self.assertIn("is not a PNG, JPEG, GIF, or WebP image", json.loads(err)["error"]["message"])
+        self.assertEqual(self.server.requests, [])
+
 
 BATCH_TEXT = (
     "# Counting visits at feeders\n\n"

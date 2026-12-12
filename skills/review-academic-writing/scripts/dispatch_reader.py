@@ -28,10 +28,13 @@ Subcommands:
   audit    run the independent fidelity audit for one proposed wording.
   challenge
            put recorded candidates to an independent challenger before the decisions stage.
+  visual   send a prompt file, a packet, and one or more images (--image), and write the
+           answer, one JSON object holding every --require key, to --out.
 
 Every call writes <label>.prompt.txt, <label>.schema.json (when the call sends a response
 schema), <label>.cli.json, <label>.response.raw, <label>.response.json (when parsable) and
-<label>.provenance.json under the events directory. With --runtime http and "json_schema":
+<label>.provenance.json under the events directory. The provenance file lists the images
+sent with the call (path, sha256, bytes, media type); the images are not copied. With --runtime http and "json_schema":
 true in the config, the masked, audit, and challenge calls send their response shape as a
 JSON Schema for constrained decoding; the claude and codex runtimes ignore it. A rejection that names the note budget, a quotation that is not exact text, a
 response that is not one JSON object, or a response written in another language when the
@@ -48,6 +51,7 @@ flags disable.
 from __future__ import annotations
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import email.utils
@@ -82,6 +86,7 @@ SYSTEM_PROMPTS = {
     "reader": "You are the reader described in the user's message. Return only the JSON the message asks for, with no code fence and no commentary.",
     "auditor": "You are the auditor described in the user's message. Return only the JSON the message asks for, with no code fence and no commentary.",
     "challenger": "You are the checker described in the user's message. Return only the JSON the message asks for, with no code fence and no commentary.",
+    "visual": "You are a careful reader who looks at the images supplied with the user's message and answers only from what is visible in them and in the packet. Return only the JSON the message asks for, with no code fence and no commentary.",
 }
 RUNTIME_FLAGS = ["-p", "--restricted", "--strict-mcp-config", "--tools", "", "--setting-sources", "", "--no-session-persistence", "--permission-prompts", "none"]
 ISOLATION_NOTE = "claude -p --restricted --strict-mcp-config --tools '' --setting-sources '' : tools disabled by the runtime, MCP and settings skipped; not an OS sandbox"
@@ -100,6 +105,13 @@ RETRY_AFTER_CAP_SECONDS = 60.0
 CONTROL_TOKEN = re.compile(r"<(/?(?:think|tool_call|tool_response))>|<\|([a-z_]+)\|>")
 LOOKALIKE_TOKEN = re.compile(r"(?:‹|\\u2039)(?:(/?(?:think|tool_call|tool_response))|\|([a-z_]+)\|)(?:›|\\u203[aA])")
 CLAUDE_DEFAULT_TIMEOUT = 900.0
+# With images the prompt goes to claude -p as one stream-json user message; the CLI accepts that input form only with
+# stream-json output and --verbose (checked with one real call on 2026-12-12).
+CLAUDE_STREAM_FLAGS = ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+# What the CLI answers in place of the model when the model was not shown the image.
+CLAUDE_IMAGE_REFUSAL = "Image could not be processed"
+MAX_IMAGES = 20
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
 CLI_DEFAULT_MODEL = "default"
 MODEL_REQUIRED = ("choose the reader and auditor model first: ask the user which model to use, then pass --model NAME, "
                   "or --model default to let the {cli} command use its own configured default.")
@@ -176,6 +188,43 @@ def encoded(value: Any) -> bytes:
     return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
+# ---------------------------------------------------------------- images
+
+
+def media_type(head: bytes) -> str | None:
+    """The image type named by a file's first bytes, or None."""
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def read_images(paths: list[Path] | None) -> list[dict[str, Any]]:
+    """Each image as {path, sha256, bytes, media_type, data}; a DispatchError names the first one that cannot be sent."""
+    paths = [Path(p) for p in paths or []]
+    if len(paths) > MAX_IMAGES:
+        raise DispatchError(f"{len(paths)} images given; one call takes at most {MAX_IMAGES}.")
+    images: list[dict[str, Any]] = []
+    for path in paths:
+        try:
+            size = path.stat().st_size
+            if size > MAX_IMAGE_BYTES:
+                raise DispatchError(f"Image {path} is {size} bytes; the limit is {MAX_IMAGE_BYTES} bytes (10 MB) per image.")
+            data = path.read_bytes()
+        except OSError as exc:
+            raise DispatchError(f"Cannot read image {path}: {exc}") from exc
+        kind = media_type(data[:12])
+        if kind is None:
+            raise DispatchError(f"{path} is not a PNG, JPEG, GIF, or WebP image (judged by its first bytes).")
+        images.append({"path": str(path), "sha256": sha256_bytes(data), "bytes": len(data), "media_type": kind, "data": data})
+    return images
+
+
 # ---------------------------------------------------------------- runtime adapter
 
 
@@ -202,8 +251,8 @@ class ClaudeRuntime:
         self.effort = effort
         self.timeout = timeout
 
-    def command(self, role: str) -> list[str]:
-        command = [self.claude, *RUNTIME_FLAGS, "--system-prompt", SYSTEM_PROMPTS[role], "--output-format", "json"]
+    def command(self, role: str, stream: bool = False) -> list[str]:
+        command = [self.claude, *RUNTIME_FLAGS, "--system-prompt", SYSTEM_PROMPTS[role], *(CLAUDE_STREAM_FLAGS if stream else ["--output-format", "json"])]
         if self.model:
             command += ["--model", self.model]
         if self.effort:
@@ -213,30 +262,61 @@ class ClaudeRuntime:
     def agent_id(self, session_id: str | None) -> str:
         return "claude-p-" + (session_id or "unknown")[:8]
 
-    def call(self, role: str, prompt: str, schema: dict[str, Any] | None = None) -> dict[str, Any]:
+    @staticmethod
+    def stream_input(prompt: str, pictures: list[dict[str, Any]]) -> bytes:
+        """One stream-json user message: the text block, then one image block per image, in order."""
+        content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+        content += [{"type": "image", "source": {"type": "base64", "media_type": p["media_type"], "data": base64.b64encode(p["data"]).decode("ascii")}} for p in pictures]
+        return (json.dumps({"type": "user", "message": {"role": "user", "content": content}, "parent_tool_use_id": None}, ensure_ascii=False) + "\n").encode("utf-8")
+
+    @staticmethod
+    def stream_result(stdout: bytes) -> dict[str, Any] | None:
+        """The result event of a stream-json run, with the other events listed by type under stream_events; None without one."""
+        result: dict[str, Any] | None = None
+        others: list[dict[str, Any]] = []
+        # Not splitlines(): it also breaks at U+2028 and U+0085, which JSON leaves unescaped inside a string.
+        for line in stdout.decode("utf-8", "replace").split("\n"):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "result":
+                result = event
+            else:
+                others.append({"type": event.get("type"), "subtype": event.get("subtype")})
+        return None if result is None else {**result, "stream_events": others}
+
+    def call(self, role: str, prompt: str, schema: dict[str, Any] | None = None, images: list[Path] | None = None) -> dict[str, Any]:
         """`schema` is accepted for a uniform interface and unused: claude -p has no constrained decoding."""
-        command = self.command(role)
+        pictures = read_images(images)
+        command = self.command(role, stream=bool(pictures))
+        sent = self.stream_input(prompt, pictures) if pictures else prompt.encode("utf-8")
         started_at = utc_now()
         clock = time.monotonic()
         try:
-            run = subprocess.run(command, input=prompt.encode("utf-8"), capture_output=True, timeout=self.timeout)
+            run = subprocess.run(command, input=sent, capture_output=True, timeout=self.timeout)
             stdout, stderr, exit_code, timed_out = run.stdout, run.stderr, run.returncode, False
         except subprocess.TimeoutExpired as exc:
             stdout, stderr, exit_code, timed_out = exc.stdout or b"", exc.stderr or b"", None, True
         seconds = round(time.monotonic() - clock, 1)
         envelope: dict[str, Any] | None
-        try:
-            envelope = json.loads(stdout.decode("utf-8"))
-            if not isinstance(envelope, dict):
+        if pictures:
+            envelope = self.stream_result(stdout)
+        else:
+            try:
+                envelope = json.loads(stdout.decode("utf-8"))
+                if not isinstance(envelope, dict):
+                    envelope = None
+            except ValueError:
                 envelope = None
-        except ValueError:
-            envelope = None
         if envelope is not None:
             record: dict[str, Any] = envelope
             result = envelope.get("result")
             raw = result.encode("utf-8") if isinstance(result, str) else encoded(result)
         else:
-            record = {"error": "stdout was not a JSON envelope", "stdout": stdout.decode("utf-8", "replace")[-4000:]}
+            record = {"error": "stdout held no result event" if pictures else "stdout was not a JSON envelope", "stdout": stdout.decode("utf-8", "replace")[-4000:]}
             raw = stdout
         usage = (envelope or {}).get("usage") or {}
         provenance = {
@@ -252,6 +332,13 @@ class ClaudeRuntime:
             "stderr": stderr.decode("utf-8", "replace")[-4000:],
         }
         error = None if exit_code == 0 else f"claude exited with {exit_code}" + (" (timeout)" if timed_out else "")
+        if error is None and pictures:
+            if envelope is None:
+                error = "claude printed no result event"
+            elif envelope.get("is_error") or envelope.get("subtype") != "success":
+                error = f"claude reported a failed turn (subtype {envelope.get('subtype')!r}, is_error {envelope.get('is_error')!r})"
+            elif isinstance(envelope.get("result"), str) and CLAUDE_IMAGE_REFUSAL in envelope["result"]:
+                error = f"claude answered {CLAUDE_IMAGE_REFUSAL!r}: the model did not see the image"
         return {"started_at": started_at, "seconds": seconds, "record": record, "raw": raw, "error": error, "provenance": provenance}
 
 
@@ -278,13 +365,17 @@ class CodexRuntime:
         self.effort = effort
         self.timeout = timeout
 
-    def command(self) -> list[str]:
+    def command(self, images: list[str] = ()) -> list[str]:
         command = [self.codex, *CODEX_FLAGS]
+        for image in images:
+            command += ["-i", image]
         if self.model:
             command += ["--model", self.model]
         if self.effort:
             command += ["-c", "model_reasoning_effort=" + json.dumps(self.effort)]
-        return command + ["-"]
+        # -i takes any number of files, so the "-" that means "prompt on stdin" would be read as one more image;
+        # "--" ends the options first.
+        return command + (["--", "-"] if images else ["-"])
 
     def agent_id(self, session_id: str | None) -> str:
         return "codex-exec-" + (session_id or "unknown")[:8]
@@ -307,9 +398,9 @@ class CodexRuntime:
                 unparsed.append(line[-400:])
         return events, unparsed
 
-    def call(self, role: str, prompt: str, schema: dict[str, Any] | None = None) -> dict[str, Any]:
+    def call(self, role: str, prompt: str, schema: dict[str, Any] | None = None, images: list[Path] | None = None) -> dict[str, Any]:
         """`schema` is accepted for a uniform interface and unused: codex exec has no constrained decoding."""
-        command = self.command()
+        command = self.command([p["path"] for p in read_images(images)])
         full_prompt = SYSTEM_PROMPTS[role] + "\n\n" + prompt
         started_at = utc_now()
         clock = time.monotonic()
@@ -541,10 +632,14 @@ class HttpRuntime:
             short = short[len("chatcmpl-"):]
         return "http-" + short[:12]
 
-    def request_body(self, role: str, prompt: str, schema: dict[str, Any] | None = None) -> dict[str, Any]:
+    def request_body(self, role: str, prompt: str, schema: dict[str, Any] | None = None, pictures: list[dict[str, Any]] = ()) -> dict[str, Any]:
+        content: Any = shield(prompt)
+        if pictures:
+            content = [{"type": "text", "text": content}]
+            content += [{"type": "image_url", "image_url": {"url": f"data:{p['media_type']};base64,{base64.b64encode(p['data']).decode('ascii')}"}} for p in pictures]
         body: dict[str, Any] = {
             "model": self.model,
-            "messages": [{"role": "system", "content": SYSTEM_PROMPTS[role]}, {"role": "user", "content": shield(prompt)}],
+            "messages": [{"role": "system", "content": SYSTEM_PROMPTS[role]}, {"role": "user", "content": content}],
             "temperature": self.temperature,
         }
         if self.max_tokens is not None:
@@ -628,8 +723,10 @@ class HttpRuntime:
         return {"status": status, "attempts": attempts, "envelope": envelope, "record": record, "raw": raw, "content": content,
                 "finish_reason": finish_reason, "restored": restored, "error": error, "usage": usage if isinstance(usage, dict) else None}
 
-    def call(self, role: str, prompt: str, schema: dict[str, Any] | None = None) -> dict[str, Any]:
-        body = self.request_body(role, prompt, schema)
+    def call(self, role: str, prompt: str, schema: dict[str, Any] | None = None, images: list[Path] | None = None) -> dict[str, Any]:
+        pictures = read_images(images)
+        # server/llm.py overrides request_body with the three-argument form, so the fourth is passed only when there are images.
+        body = self.request_body(role, prompt, schema, pictures) if pictures else self.request_body(role, prompt, schema)
         started_at = utc_now()
         clock = time.monotonic()
         result = self.exchange(body)
@@ -734,7 +831,8 @@ class Events:
         return self.dir / f"{label}.{suffix}"
 
     def dispatch(self, runtime: Runtime, role: str, label: str, generic: str, payload: bytes, packet_file: Path, note: str | None, corrects: str | None,
-                 schema: dict[str, Any] | None = None) -> dict[str, Any]:
+                 schema: dict[str, Any] | None = None, images: list[Path] | None = None) -> dict[str, Any]:
+        pictures = [{k: p[k] for k in ("path", "sha256", "bytes", "media_type")} for p in read_images(images)]
         source = generic + ("\n\n" + note if note else "")
         prompt = source + "\n\n" + payload.decode("utf-8")
         write_new(self.path(label, "prompt.txt"), prompt.encode("utf-8"))
@@ -744,7 +842,7 @@ class Events:
             schema = None  # only an http runtime configured with json_schema sends one; the others keep their file set
         if schema is not None:
             write_new(self.path(label, "schema.json"), encoded(schema))
-        run = runtime.call(role, prompt, schema)
+        run = runtime.call(role, prompt, schema, images) if images else runtime.call(role, prompt, schema)
         write_new(self.path(label, "cli.json"), encoded(run["record"]))
         raw: bytes = run["raw"]
         write_new(self.path(label, "response.raw"), raw)
@@ -766,6 +864,7 @@ class Events:
             "packet_file": str(packet_file),
             "packet_sha256": sha256_bytes(packet_file.read_bytes()) if packet_file.is_file() else None,
             "prompt_sha256": sha256_bytes(prompt.encode("utf-8")),
+            "images": pictures,
             "parse_error": parse_error,
             "fence_stripped": fence_stripped,
             "isolation": runtime.isolation,
@@ -957,8 +1056,10 @@ def classify_helper_error(exc: BaseException) -> Failure:
 
 
 def attempt_chain(events: Events, runtime: Runtime, role: str, base: str, generic: str, payload: bytes, packet_file: Path, accept: Callable[[dict[str, Any]], Any],
-                  schema: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, Any, Failure | None]:
+                  schema: dict[str, Any] | None = None, images: list[Path] | None = None) -> tuple[dict[str, Any] | None, Any, Failure | None]:
     """Dispatch, validate, and correct up to MAX_CORRECTIONS times. Returns (call, accepted value, failure).
+
+    A correction resends the same images.
 
     Every answer is written in English. An answer that holds text in another script is sent
     back for correction, unless the input itself held such text (manuscript or reader profile),
@@ -974,7 +1075,7 @@ def attempt_chain(events: Events, runtime: Runtime, role: str, base: str, generi
     check_language = rp.OTHER_SCRIPT.search(payload.decode("utf-8", "replace")) is None
     for number, suffix in enumerate(ATTEMPT_SUFFIXES):
         label = base + suffix
-        call = events.dispatch(runtime, role, label, generic, payload, packet_file, note, base if suffix else None, schema)
+        call = events.dispatch(runtime, role, label, generic, payload, packet_file, note, base if suffix else None, schema, images)
         if call["parsed"] is None:
             failure = Failure("rejected" if call.get("rejected_by_runtime") else "format", call["parse_error"] or "no response")
         else:
@@ -1667,6 +1768,40 @@ def run_challenge(args: argparse.Namespace, events: Events, runtime: Runtime) ->
                          True, {"label": call["label"], "challenge": str(out), "verdicts": counts, "disputed": disputed})
 
 
+def run_visual(args: argparse.Namespace, events: Events, runtime: Runtime) -> dict[str, Any]:
+    """Send a prompt file, a packet, and images; the layout of the text is the other commands' (prompt, blank line, packet)."""
+    out = Path(args.out)
+    if out.exists():
+        raise DispatchError(f"Refusing to overwrite: {out}")
+    prompt_file, packet_file = Path(args.prompt_file), Path(args.packet)
+    if not prompt_file.is_file():
+        raise DispatchError(f"--prompt-file not found: {prompt_file}")
+    generic = prompt_file.read_text(encoding="utf-8").rstrip("\n")
+    rp.load_json(packet_file)
+    schema = None
+    if args.schema:
+        schema = rp.load_json(args.schema)
+        if not isinstance(schema, dict):
+            raise DispatchError("--schema must hold one JSON object (a JSON Schema).")
+    images = [Path(p) for p in args.image]
+    required = list(args.require or [])
+    label = args.label or next_label(events, "V")
+
+    def accept(call: dict[str, Any]) -> dict[str, Any]:
+        answer = call["parsed"]
+        missing = [key for key in required if key not in answer]
+        if missing:
+            raise Failure("format", f"the answer must be a JSON object that holds the key(s) {', '.join(required)}; missing: {', '.join(missing)}")
+        write_new(out, encoded(answer))
+        return answer
+
+    call, _answer, failure = attempt_chain(events, runtime, "visual", label, generic, packet_file.read_bytes(), packet_file, accept, schema, images)
+    extra = {"out": str(out), "images": len(images)}
+    if failure is not None:
+        return events.finish("visual", stop_message(label, failure), False, {"label": label, **extra})
+    return events.finish("visual", f"{call['label']} answered from {len(images)} image(s); written to {out}.", True, {"label": call["label"], **extra})
+
+
 # ---------------------------------------------------------------- CLI
 
 
@@ -1685,7 +1820,7 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--timeout", type=float, help="Seconds allowed per call (default 900 for claude and codex; the config's timeout_seconds, default 300, for http).")
         command.add_argument("--prompts-dir", help=f"Generic prompt files (default {PROMPTS_DIR}).")
         if label:
-            command.add_argument("--label", help="Label for this call (default: next free P01/BR01, or the candidate id).")
+            command.add_argument("--label", help="Label for this call (default: next free P01/BR01/V01, or the candidate id).")
 
     batch = commands.add_parser("prefix-batch", help="Dispatch every prefix entry of a checkpoint plan, several at a time. The plan comes from a journal (--journal) or from files (--plan and --profile).")
     common(batch, label=False)
@@ -1737,6 +1872,14 @@ def _parser() -> argparse.ArgumentParser:
     challenge.add_argument("--index", required=True, help="index.json of the manuscript; every block is shown to the challenger.")
     challenge.add_argument("--profile", required=True, help="The reader profile the candidates were judged for.")
     challenge.add_argument("--out", required=True, help="Challenge file to write (shape of assets/notes/challenge.json).")
+    visual = commands.add_parser("visual", help="Send a prompt file, a packet, and images; write the answer, one JSON object, to --out.")
+    common(visual)
+    visual.add_argument("--prompt-file", required=True, help="Text file with the instructions; sent first, then a blank line, then the packet.")
+    visual.add_argument("--packet", required=True, help="JSON file sent after the prompt, byte for byte.")
+    visual.add_argument("--image", required=True, nargs="+", action="extend", metavar="FILE", help=f"PNG, JPEG, GIF, or WebP files, sent in this order: at most {MAX_IMAGES}, each at most {MAX_IMAGE_BYTES} bytes.")
+    visual.add_argument("--out", required=True, help="File for the accepted answer; must not exist.")
+    visual.add_argument("--require", nargs="+", action="extend", metavar="KEY", help="Keys the answer must hold; an answer without one is sent back for a format correction.")
+    visual.add_argument("--schema", help="JSON Schema of the answer, sent for constrained decoding by an http runtime whose config has json_schema true; the other runtimes ignore it.")
     return parser
 
 
@@ -1770,7 +1913,7 @@ def main(argv: list[str] | None = None) -> int:
         args = _parser().parse_args(argv)
         events = Events(Path(args.events), Path(args.prompts_dir) if args.prompts_dir else PROMPTS_DIR)
         runtime = build_runtime(args)
-        handler = {"prefix": run_prefix, "prefix-batch": run_prefix_batch, "masked": run_masked, "branch": run_branch, "audit": run_audit, "challenge": run_challenge}[args.command]
+        handler = {"prefix": run_prefix, "prefix-batch": run_prefix_batch, "masked": run_masked, "branch": run_branch, "audit": run_audit, "challenge": run_challenge, "visual": run_visual}[args.command]
         summary = handler(args, events, runtime)
         print_summary(summary)
         return 0 if summary["ok"] else 1
