@@ -253,7 +253,7 @@ What each runtime does with the images:
 
 A call without images is unchanged on every runtime: the same command line, the same request body, and the same files, apart from the empty `images` list in the provenance file.
 
-What was checked against a real service: the `claude` form was checked with one real call on 2026-12-12 (the model saw the image, and the stream ended in the result event described above). The `codex` and `http` forms are tested against stub programs only; neither has been run against the real `codex` command or a real endpoint. The tests for all three use fake executables and a stub endpoint.
+What was checked against a real service: the `claude` form was checked with one real call on 2026-12-12 (the model saw the image, and the stream ended in the result event described above), and the finished `visual` command was then run once against the real `claude` command with one test image: the answer was accepted and the provenance file recorded the image and the model. The `codex` and `http` forms are tested against stub programs only; neither has been run against the real `codex` command or a real endpoint. The tests for all three use fake executables and a stub endpoint.
 
 ## Fully automatic server run
 
